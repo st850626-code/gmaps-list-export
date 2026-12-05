@@ -12,14 +12,15 @@ import urllib.request
 from collections import deque
 from threading import Lock
 from urllib.error import URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 
 LIST_PATH = re.compile(r"/maps/(?:placelists/list/-?[A-Za-z0-9_-]+/?|@[^/]*/data=[^/]+/?)")
 SHORT_PATH = re.compile(r"/[A-Za-z0-9]+/?")
 LEGACY_SHORT_PATH = re.compile(r"/maps/[A-Za-z0-9]+/?")
 ENTITY_PATH = "/maps/preview/entitylist/getlist"
-CHALLENGE_HOSTS = {"accounts.google.com", "consent.google.com", "sorry.google.com"}
+MAPS_HOST = "www.google.com"
+REGIONAL_MAPS_HOST = "www.google.com.hk"
 GOOGLE_WEB_HOST = re.compile(r"(?:www\.|maps\.)?google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})")
 GOOGLE_CHALLENGE_HOST = re.compile(r"(?:accounts|consent|sorry)\.google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})")
 CHALLENGE_BODY = re.compile(
@@ -69,23 +70,60 @@ def redirect_failure(url):
     return "redirect_other_path"
 
 
-def valid_url(url, *, allow_entity=False):
+def safe_url(url):
     if not isinstance(url, str) or len(url) > 4096 or re.search(r"[\x00-\x20\x7f\\]", url):
-        return False
+        return None
     try:
         parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.netloc.lower() not in {parsed.hostname, f"{parsed.hostname}:443"}:
+            return None
     except ValueError:
-        return False
+        return None
+    if parsed.fragment or re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
+        return None
+    return parsed
 
-    if parsed.scheme != "https" or parsed.fragment or re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
+
+def valid_url(url, *, allow_entity=False, allow_regional=False):
+    parsed = safe_url(url)
+    if not parsed:
         return False
-    if parsed.netloc.lower() in {"maps.app.goo.gl", "maps.app.goo.gl:443"}:
+    if parsed.hostname == "maps.app.goo.gl":
         return bool(SHORT_PATH.fullmatch(parsed.path))
-    if parsed.netloc.lower() in {"goo.gl", "goo.gl:443"}:
+    if parsed.hostname == "goo.gl":
         return bool(LEGACY_SHORT_PATH.fullmatch(parsed.path))
-    if parsed.netloc.lower() not in {"www.google.com", "www.google.com:443"}:
+    if parsed.hostname == REGIONAL_MAPS_HOST and allow_regional:
+        return bool(LIST_PATH.fullmatch(parsed.path))
+    if parsed.hostname != MAPS_HOST:
         return False
     return bool(LIST_PATH.fullmatch(parsed.path)) or (allow_entity and parsed.path == ENTITY_PATH)
+
+
+def is_challenge(url):
+    host = url.hostname or ""
+    return GOOGLE_CHALLENGE_HOST.fullmatch(host) or (
+        GOOGLE_WEB_HOST.fullmatch(host) and path_kind(url.path) in {"sorry", "signin", "consent"}
+    )
+
+
+def wrapper_destination(url):
+    parsed = safe_url(url)
+    if not parsed or parsed.hostname != REGIONAL_MAPS_HOST or parsed.path != "/url":
+        return None
+    try:
+        destinations = [value for key, value in parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=32)
+                        if key in {"q", "url"}]
+        if len(destinations) == 1:
+            urlsplit(destinations[0])
+            return destinations[0]
+    except ValueError:
+        return None
+    return None
+
+
+def valid_wrapper_destination(url):
+    parsed = safe_url(url)
+    return bool(parsed and parsed.hostname in {MAPS_HOST, REGIONAL_MAPS_HOST} and LIST_PATH.fullmatch(parsed.path))
 
 
 class MapsRedirect(urllib.request.HTTPRedirectHandler):
@@ -95,19 +133,26 @@ class MapsRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
         host = target.hostname or ""
-        if GOOGLE_CHALLENGE_HOST.fullmatch(host) or (
-            GOOGLE_WEB_HOST.fullmatch(host)
-            and path_kind(target.path) in {"sorry", "signin", "consent"}
-        ):
+        source = urlsplit(req.full_url)
+        stage = path_kind(source.path)
+        if is_challenge(target):
             fp.close()
-            stage = path_kind(urlsplit(req.full_url).path)
             raise GoogleVerification(f"redirect:{host}:{path_kind(target.path)}:from_{stage}")
-        if urlsplit(req.full_url).path == ENTITY_PATH:
+        if source.path == ENTITY_PATH:
             fp.close()
             raise MapsTransportError("entity_redirect")
-        if not valid_url(newurl):
+        if host == REGIONAL_MAPS_HOST and target.path == "/url":
+            destination = wrapper_destination(newurl)
+            if destination and is_challenge(urlsplit(destination)):
+                fp.close()
+                raise GoogleVerification("redirect_wrapper_verification")
+            if not (source.hostname in {MAPS_HOST, REGIONAL_MAPS_HOST}
+                    and stage == "list" and valid_wrapper_destination(destination)):
+                fp.close()
+                reason = redirect_failure(destination) if destination else "no_unique_target"
+                raise MapsTransportError(f"redirect_google_wrapper:{reason}:from_{stage}")
+        elif not valid_url(newurl, allow_regional=True):
             fp.close()
-            stage = path_kind(urlsplit(req.full_url).path)
             raise MapsTransportError(f"{redirect_failure(newurl)}:from_{stage}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -131,7 +176,8 @@ class MapsResponse(urllib.request.BaseHandler):
     handler_order = 900
 
     def https_request(self, request):
-        if not valid_url(request.full_url, allow_entity=True):
+        if not (valid_url(request.full_url, allow_entity=True, allow_regional=True)
+                or valid_wrapper_destination(wrapper_destination(request.full_url))):
             raise ValueError("Unexpected Maps request")
         request.add_header("User-Agent", "MapsToAI/0.2")
         return request
@@ -152,6 +198,8 @@ class MapsResponse(urllib.request.BaseHandler):
             if response.code != 200:
                 stage = "entity" if entity else "resolve"
                 raise MapsTransportError(f"{stage}_http_{response.code}")
+            if urlsplit(request.full_url).path == "/url":
+                raise MapsTransportError("redirect_google_wrapper_no_redirect")
             if entity:
                 max_bytes = 8 * 1024 * 1024
                 sample += response.read(max_bytes - len(sample) + 1)
@@ -262,7 +310,7 @@ def too_large(_error):
 @app.get("/")
 @app.get("/health")
 def health():
-    return jsonify(service="Maps to AI", status="online", version="0.2.2")
+    return jsonify(service="Maps to AI", status="online", version="0.2.3")
 
 
 @app.post("/api/parse")
