@@ -1,159 +1,257 @@
-import os
-import sys
-import json
-import re
 import hmac
-import time
+import io
+import json
+import os
+import re
 import socket
 import subprocess
+import sys
+import time
 import urllib.request
-from urllib.parse import urlsplit
 from collections import deque
+from threading import Lock
+from urllib.error import URLError
+from urllib.parse import urlsplit
 
 
-def valid_url(url):
+LIST_PATH = re.compile(r"/maps/(?:placelists/list/-?[A-Za-z0-9_-]+/?|@[^/]+(?:/data=[^/]+)?/?)")
+SHORT_PATH = re.compile(r"/[A-Za-z0-9]+/?")
+ENTITY_PATH = "/maps/preview/entitylist/getlist"
+CHALLENGE_HOSTS = {"accounts.google.com", "consent.google.com", "sorry.google.com"}
+CHALLENGE_BODY = re.compile(
+    rb"(?:our systems have detected unusual traffic|id=[\"']captcha-form[\"']|"
+    rb"<form[^>]{0,2000}(?:/sorry/|consent\.google\.com|accounts\.google\.com))",
+    re.IGNORECASE,
+)
+VERIFY_EXIT = 20
+TIMEOUT_EXIT = 21
+INVALID_LIST_EXIT = 22
+
+
+class GoogleVerification(Exception):
+    pass
+
+
+def valid_url(url, *, allow_entity=False):
+    if not isinstance(url, str) or len(url) > 4096 or re.search(r"[\x00-\x20\x7f\\]", url):
+        return False
     try:
-        if not isinstance(url, str) or len(url) > 4096:
-            return False
-        u = urlsplit(url)
-        if (u.scheme != "https" or u.username or u.password
-                or u.port not in (None, 443)):
-            return False
-
-        if u.hostname == "maps.app.goo.gl":
-            return bool(re.fullmatch(r"/[A-Za-z0-9]+/?", u.path))
-
-        return (
-            u.hostname == "www.google.com"
-            and u.path.startswith("/maps/")
-        )
+        parsed = urlsplit(url)
     except ValueError:
         return False
 
+    if parsed.scheme != "https" or parsed.fragment or re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
+        return False
+    if parsed.netloc.lower() in {"maps.app.goo.gl", "maps.app.goo.gl:443"}:
+        return bool(SHORT_PATH.fullmatch(parsed.path))
+    if parsed.netloc.lower() not in {"www.google.com", "www.google.com:443"}:
+        return False
+    return bool(LIST_PATH.fullmatch(parsed.path)) or (allow_entity and parsed.path == ENTITY_PATH)
 
-# 獨立解析程序
-if __name__ == "__main__":
-    try:
-        url = sys.stdin.read()
-        if not valid_url(url):
-            raise ValueError("Invalid URL")
 
-        socket.setdefaulttimeout(10)
+class MapsRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+    max_repeats = 1
 
-        class SafeRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code,
-                                 msg, headers, newurl):
-                if not valid_url(newurl):
-                    raise ValueError("Redirect blocked")
-                return super().redirect_request(
-                    req, fp, code, msg, headers, newurl
-                )
-
-        original = urllib.request.build_opener
-
-        def safe_opener(*handlers):
-            return original(SafeRedirect(), *handlers)
-
-        urllib.request.build_opener = safe_opener
-
-        from gmaps_list_export import (
-            resolve_list, fetch_places, parse_place
-        )
-
-        list_id, token, opener = resolve_list(url)
-        title, raw = fetch_places(list_id, token, opener)
-        places = [parse_place(p) for p in raw]
-
-        print(json.dumps({
-            "success": True,
-            "title": title,
-            "count": len(places),
-            "possibly_truncated": len(places) >= 500,
-            "places": places
-        }, ensure_ascii=False, allow_nan=False))
-
-    except (Exception, SystemExit):
-        sys.exit(1)
-
-else:
-    from flask import Flask, request, jsonify
-
-    app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 8192
-
-    API_KEY = os.environ.get("MAPS_API_KEY", "")
-    usage = deque()
-
-    @app.after_request
-    def no_cache(response):
-        response.headers["Cache-Control"] = "no-store"
-        return response
-
-    @app.get("/")
-    @app.get("/health")
-    def health():
-        return jsonify({
-            "service": "Maps to AI",
-            "status": "online",
-            "version": "0.1.0"
-        })
-
-    @app.post("/api/parse")
-    def parse():
-        key = request.headers.get("X-API-Key", "")
-
-        if not API_KEY or not hmac.compare_digest(
-            key.encode(), API_KEY.encode()
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.hostname in CHALLENGE_HOSTS or (
+            target.hostname == "www.google.com"
+            and target.path.lstrip("/").split("/", 1)[0] in {"sorry", "signin"}
         ):
-            return jsonify({
-                "success": False,
-                "error": "Unauthorized"
-            }), 401
+            fp.close()
+            raise GoogleVerification
+        if urlsplit(req.full_url).path == ENTITY_PATH or not valid_url(newurl):
+            fp.close()
+            raise ValueError("Unexpected Maps redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-        data = request.get_json(silent=True)
-        url = data.get("url", "") if isinstance(data, dict) else ""
 
-        if not valid_url(url):
-            return jsonify({
-                "success": False,
-                "error": "請提供有效的 Google Maps 分享連結"
-            }), 400
+class BufferedMapsResponse(io.BytesIO):
+    def __init__(self, content, response):
+        super().__init__(content)
+        self.headers = response.headers
+        self.url = response.url
+        self.code = 200
+        self.msg = "OK"
 
+    def info(self):
+        return self.headers
+
+    def geturl(self):
+        return self.url
+
+
+class MapsResponse(urllib.request.BaseHandler):
+    handler_order = 900
+
+    def https_request(self, request):
+        if not valid_url(request.full_url, allow_entity=True):
+            raise ValueError("Unexpected Maps request")
+        request.add_header("User-Agent", "MapsToAI/0.2")
+        return request
+
+    def https_response(self, request, response):
+        if response.code in {401, 403, 429}:
+            response.close()
+            raise GoogleVerification
+        if 300 <= response.code < 400:
+            return response
+
+        entity = urlsplit(request.full_url).path == ENTITY_PATH
+        sample_size = 65536
+        with response:
+            sample = response.read(sample_size)
+            if CHALLENGE_BODY.search(sample):
+                raise GoogleVerification
+            if response.code != 200:
+                raise URLError("Maps returned an unexpected status")
+            if entity:
+                max_bytes = 8 * 1024 * 1024
+                sample += response.read(max_bytes - len(sample) + 1)
+                if len(sample) > max_bytes:
+                    raise ValueError("Maps response too large")
+                stripped = sample.lstrip()
+                if not stripped.startswith((b")]}'", b"[")):
+                    raise ValueError("Unexpected Maps response")
+        return BufferedMapsResponse(sample, response)
+
+
+def parse_maps(url):
+    if not valid_url(url):
+        raise ValueError("Invalid Maps URL")
+
+    from gmaps_list_export import fetch_places, parse_place, resolve_list
+
+    socket.setdefaulttimeout(8)
+    build_opener = urllib.request.build_opener
+    # The CLI builds its own opener. Apply the API policy only in this child process.
+    urllib.request.build_opener = lambda *handlers: build_opener(
+        urllib.request.ProxyHandler({}), MapsRedirect(), MapsResponse(), *handlers
+    )
+    try:
+        list_id, token, opener = resolve_list(url)
+    finally:
+        urllib.request.build_opener = build_opener
+    title, raw_places = fetch_places(list_id, token, opener)
+    places = [parse_place(place) for place in raw_places]
+    return {
+        "success": True,
+        "title": title,
+        "count": len(places),
+        "possibly_truncated": len(places) >= 500,
+        "places": places,
+    }
+
+
+def worker():
+    try:
+        result = parse_maps(sys.stdin.read(4097))
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return 0
+    except GoogleVerification:
+        return VERIFY_EXIT
+    except TimeoutError:
+        return TIMEOUT_EXIT
+    except URLError as error:
+        return TIMEOUT_EXIT if isinstance(error.reason, TimeoutError) else 1
+    except SystemExit:
+        return INVALID_LIST_EXIT
+    except Exception:
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(worker())
+
+
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+app.config.update(MAX_CONTENT_LENGTH=8192, MAPS_API_KEY=os.environ.get("MAPS_API_KEY", ""))
+usage = deque()
+state_lock = Lock()
+parsing = False
+google_blocked = False
+
+
+def error_response(status, code, message):
+    return jsonify(success=False, code=code, error=message), status
+
+
+@app.after_request
+def no_cache(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return error_response(413, "payload_too_large", "分享連結資料過長")
+
+
+@app.get("/")
+@app.get("/health")
+def health():
+    return jsonify(service="Maps to AI", status="online", version="0.2.0")
+
+
+@app.post("/api/parse")
+def parse():
+    global parsing, google_blocked
+
+    expected = app.config["MAPS_API_KEY"]
+    provided = request.headers.get("X-API-Key", "")
+    if not expected or not hmac.compare_digest(provided.encode(), expected.encode()):
+        return error_response(401, "unauthorized", "Unauthorized")
+
+    data = request.get_json(silent=True)
+    url = data.get("url", "") if isinstance(data, dict) else ""
+    if not valid_url(url):
+        return error_response(400, "invalid_url", "請提供有效的 Google Maps 清單分享連結")
+
+    with state_lock:
+        if google_blocked:
+            return error_response(503, "google_verification", "Google 要求驗證或限制流量，已暫停解析")
         now = time.monotonic()
-
         while usage and now - usage[0] >= 86400:
             usage.popleft()
-
-        if len(usage) >= 100 or sum(
-            now - t < 60 for t in usage
-        ) >= 5:
-            return jsonify({
-                "success": False,
-                "error": "已達使用上限，請稍後再試"
-            }), 429
-
+        if len(usage) >= 100 or sum(now - started < 60 for started in usage) >= 5:
+            return error_response(429, "rate_limit", "已達使用上限，請稍後再試")
+        if parsing:
+            return error_response(429, "busy", "正在讀取另一份清單，請稍後再試")
         usage.append(now)
+        parsing = True
 
-        try:
-            result = subprocess.run(
-                [sys.executable, os.path.abspath(__file__)],
-                input=url,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=True
-            )
+    try:
+        child_env = {"PYTHONIOENCODING": "utf-8"}
+        if "SYSTEMROOT" in os.environ:
+            child_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(__file__)],
+            input=url,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=25,
+            env=child_env,
+        )
+        if result.returncode == VERIFY_EXIT:
+            with state_lock:
+                google_blocked = True
+            return error_response(503, "google_verification", "Google 要求驗證或限制流量，已暫停解析")
+        if result.returncode == TIMEOUT_EXIT:
+            return error_response(504, "timeout", "讀取逾時")
+        if result.returncode == INVALID_LIST_EXIT:
+            return error_response(400, "invalid_url", "這個連結未指向 Google Maps 收藏清單")
+        if result.returncode == 0:
             return jsonify(json.loads(result.stdout))
+    except subprocess.TimeoutExpired:
+        return error_response(504, "timeout", "讀取逾時")
+    except (OSError, ValueError):
+        pass
+    finally:
+        with state_lock:
+            parsing = False
 
-        except subprocess.TimeoutExpired:
-            return jsonify({
-                "success": False,
-                "error": "讀取逾時"
-            }), 504
-
-        except Exception:
-            return jsonify({
-                "success": False,
-                "error": "無法讀取清單，請確認分享權限"
-            }), 502
+    return error_response(502, "parse_failed", "無法讀取清單，請確認分享權限")
