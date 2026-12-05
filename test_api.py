@@ -6,28 +6,30 @@ import unittest
 import urllib.request
 from email.message import Message
 from unittest.mock import patch
+from urllib.parse import urlencode
 from urllib.response import addinfourl
 
 import api
 
 
 SHORT = "https://maps.app.goo.gl/FictionalList"
+MOBILE = SHORT + "?g_st=i"
 LEGACY = "https://goo.gl/maps/FictionalList"
 LONG = "https://www.google.com/maps/placelists/list/example"
 REDIRECTED_LIST = "https://www.google.com/maps/@/data=!3m1!4b1!4m3!11m2!2sexample!3e3"
 
 
 class MapsTransport(urllib.request.HTTPSHandler):
-    def __init__(self, redirect=LONG):
-        self.redirect = redirect
+    def __init__(self, redirect=LONG, redirects=None):
+        self.redirects = redirects if redirects is not None else {SHORT: redirect, LEGACY: redirect}
         self.paths = []
 
     def https_open(self, request):
         url = request.full_url
         self.paths.append(url.split("?", 1)[0])
         headers = Message()
-        if url in {SHORT, LEGACY}:
-            headers["Location"] = self.redirect
+        if url in self.redirects:
+            headers["Location"] = self.redirects[url]
             response = addinfourl(io.BytesIO(), headers, url, 302)
             response.msg = "Found"
             return response
@@ -79,6 +81,44 @@ class TransportTests(unittest.TestCase):
                 with self.assertRaises(api.GoogleVerification):
                     api.MapsResponse().https_response(urllib.request.Request(LONG), response)
                 self.assertTrue(response.closed)
+
+    def test_mobile_regional_wrapper_and_desktop_resolve_same_list(self):
+        regional_view = REDIRECTED_LIST.replace("www.google.com", "www.google.com.hk")
+        wrapper = "https://www.google.com.hk/url?" + urlencode({"q": regional_view, "sa": "t"})
+        for url in (MOBILE, SHORT):
+            with self.subTest(url=url):
+                transport = MapsTransport(redirects={url: LONG, LONG: wrapper, wrapper: regional_view})
+                mobile = self.run_parser(transport, url)
+                desktop = self.run_parser(MapsTransport(REDIRECTED_LIST))
+                self.assertEqual(mobile, desktop)
+                self.assertEqual(transport.paths[:4], [SHORT, LONG, "https://www.google.com.hk/url", regional_view])
+                self.assertFalse(api.valid_url(wrapper))
+
+    def test_mobile_wrapper_blocks_external_and_verification_destinations(self):
+        cases = (
+            ("https://example.test/maps/placelists/list/example", api.MapsTransportError),
+            ("https://www.google.com.hk/sorry/index", api.GoogleVerification),
+            ("https://accounts.google.com.hk/ServiceLogin", api.GoogleVerification),
+        )
+        for destination, error in cases:
+            with self.subTest(destination=destination):
+                wrapper = "https://www.google.com.hk/url?" + urlencode({"url": destination})
+                transport = MapsTransport(redirects={MOBILE: LONG, LONG: wrapper})
+                with self.assertRaises(error):
+                    self.run_parser(transport, MOBILE)
+                self.assertEqual(transport.paths, [SHORT, LONG])
+
+    def test_mobile_wrapper_stops_at_external_or_verification_redirect(self):
+        wrapper = "https://www.google.com.hk/url?" + urlencode({"url": REDIRECTED_LIST})
+        for destination, error in (
+            ("https://example.test/", api.MapsTransportError),
+            ("https://www.google.com.hk/sorry/index", api.GoogleVerification),
+        ):
+            with self.subTest(destination=destination):
+                transport = MapsTransport(redirects={MOBILE: LONG, LONG: wrapper, wrapper: destination})
+                with self.assertRaises(error):
+                    self.run_parser(transport, MOBILE)
+                self.assertEqual(transport.paths, [SHORT, LONG, "https://www.google.com.hk/url"])
 
 
 class ApiTests(unittest.TestCase):
