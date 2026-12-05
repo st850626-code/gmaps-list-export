@@ -20,6 +20,8 @@ SHORT_PATH = re.compile(r"/[A-Za-z0-9]+/?")
 LEGACY_SHORT_PATH = re.compile(r"/maps/[A-Za-z0-9]+/?")
 ENTITY_PATH = "/maps/preview/entitylist/getlist"
 CHALLENGE_HOSTS = {"accounts.google.com", "consent.google.com", "sorry.google.com"}
+GOOGLE_WEB_HOST = re.compile(r"(?:www\.|maps\.)?google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})")
+GOOGLE_CHALLENGE_HOST = re.compile(r"(?:accounts|consent|sorry)\.google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})")
 CHALLENGE_BODY = re.compile(
     rb"(?:our systems have detected unusual traffic|id=[\"']captcha-form[\"']|"
     rb"<form[^>]{0,2000}(?:/sorry/|consent\.google\.com|accounts\.google\.com))",
@@ -38,6 +40,15 @@ class MapsTransportError(ValueError):
     pass
 
 
+def path_kind(path):
+    if path.startswith("/maps/placelists/list/"):
+        return "list"
+    if path.startswith("/maps/@"):
+        return "view"
+    first = path.lstrip("/").split("/", 1)[0].lower()
+    return first if first in {"maps", "sorry", "signin", "consent", "search", "url", "webhp"} else "other"
+
+
 def redirect_failure(url):
     parsed = urlsplit(url)
     if len(url) > 4096:
@@ -46,9 +57,8 @@ def redirect_failure(url):
         return "redirect_fragment"
     if parsed.hostname not in {"www.google.com", "maps.app.goo.gl", "goo.gl"}:
         host = parsed.hostname or ""
-        if re.fullmatch(r"(?:www\.|maps\.)?google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})", host):
-            kind = "list" if parsed.path.startswith("/maps/placelists/list/") else "view" if parsed.path.startswith("/maps/@") else "other"
-            return f"redirect_google_host:{host}:{kind}"
+        if GOOGLE_WEB_HOST.fullmatch(host):
+            return f"redirect_google_host:{host}:{path_kind(parsed.path)}"
         return "redirect_other_host"
     if re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
         return "redirect_encoded_path"
@@ -84,18 +94,21 @@ class MapsRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
-        if target.hostname in CHALLENGE_HOSTS or (
-            target.hostname == "www.google.com"
-            and target.path.lstrip("/").split("/", 1)[0] in {"sorry", "signin"}
+        host = target.hostname or ""
+        if GOOGLE_CHALLENGE_HOST.fullmatch(host) or (
+            GOOGLE_WEB_HOST.fullmatch(host)
+            and path_kind(target.path) in {"sorry", "signin", "consent"}
         ):
             fp.close()
-            raise GoogleVerification
+            stage = path_kind(urlsplit(req.full_url).path)
+            raise GoogleVerification(f"redirect:{host}:{path_kind(target.path)}:from_{stage}")
         if urlsplit(req.full_url).path == ENTITY_PATH:
             fp.close()
             raise MapsTransportError("entity_redirect")
         if not valid_url(newurl):
             fp.close()
-            raise MapsTransportError(redirect_failure(newurl))
+            stage = path_kind(urlsplit(req.full_url).path)
+            raise MapsTransportError(f"{redirect_failure(newurl)}:from_{stage}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -126,7 +139,7 @@ class MapsResponse(urllib.request.BaseHandler):
     def https_response(self, request, response):
         if response.code in {401, 403, 429}:
             response.close()
-            raise GoogleVerification
+            raise GoogleVerification(f"http_{response.code}")
         if 300 <= response.code < 400:
             return response
 
@@ -135,7 +148,7 @@ class MapsResponse(urllib.request.BaseHandler):
         with response:
             sample = response.read(sample_size)
             if CHALLENGE_BODY.search(sample):
-                raise GoogleVerification
+                raise GoogleVerification("verification_page")
             if response.code != 200:
                 stage = "entity" if entity else "resolve"
                 raise MapsTransportError(f"{stage}_http_{response.code}")
@@ -182,7 +195,8 @@ def worker():
         result = parse_maps(sys.stdin.read(4097))
         sys.stdout.write(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 0
-    except GoogleVerification:
+    except GoogleVerification as error:
+        sys.stdout.write(str(error))
         return VERIFY_EXIT
     except TimeoutError:
         return TIMEOUT_EXIT
@@ -289,9 +303,11 @@ def parse():
             timeout=25,
             env=child_env,
         )
+        reason = result.stdout if re.fullmatch(r"[A-Za-z0-9_.:]{1,96}", result.stdout or "") else "worker_failure"
         if result.returncode == VERIFY_EXIT:
             with state_lock:
                 google_blocked = True
+            app.logger.warning("maps_google_verification reason=%s", reason)
             return error_response(503, "google_verification", "Google 要求驗證或限制流量，已暫停解析")
         if result.returncode == TIMEOUT_EXIT:
             return error_response(504, "timeout", "讀取逾時")
@@ -299,7 +315,6 @@ def parse():
             return error_response(400, "invalid_url", "這個連結未指向 Google Maps 收藏清單")
         if result.returncode == 0:
             return jsonify(json.loads(result.stdout))
-        reason = result.stdout if re.fullmatch(r"[A-Za-z0-9_.:]{1,96}", result.stdout or "") else "worker_failure"
         app.logger.warning("maps_parse_failed reason=%s", reason)
     except subprocess.TimeoutExpired:
         return error_response(504, "timeout", "讀取逾時")
