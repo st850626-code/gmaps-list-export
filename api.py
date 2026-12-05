@@ -14,7 +14,7 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 
 
-LIST_PATH = re.compile(r"/maps/(?:placelists/list/-?[A-Za-z0-9_-]+/?|@[^/]+(?:/data=[^/]+)?/?)")
+LIST_PATH = re.compile(r"/maps/(?:placelists/list/-?[A-Za-z0-9_-]+/?|@[^/]*/data=[^/]+/?)")
 SHORT_PATH = re.compile(r"/[A-Za-z0-9]+/?")
 ENTITY_PATH = "/maps/preview/entitylist/getlist"
 CHALLENGE_HOSTS = {"accounts.google.com", "consent.google.com", "sorry.google.com"}
@@ -193,7 +193,7 @@ def too_large(_error):
 @app.get("/")
 @app.get("/health")
 def health():
-    return jsonify(service="Maps to AI", status="online", version="0.2.0")
+    return jsonify(service="Maps to AI", status="online", version="0.2.1")
 
 
 @app.post("/api/parse")
