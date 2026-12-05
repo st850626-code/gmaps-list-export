@@ -120,6 +120,26 @@ class TransportTests(unittest.TestCase):
                     self.run_parser(transport, MOBILE)
                 self.assertEqual(transport.paths, [SHORT, LONG, "https://www.google.com.hk/url"])
 
+    def test_mobile_uses_matching_list_reference_at_the_hop_limit(self):
+        second_list = LONG + "?render=example"
+        wrapper = "https://www.google.com.hk/url?" + urlencode({"url": second_list})
+        redirects = {MOBILE: LONG, LONG: wrapper, wrapper: second_list, second_list: REDIRECTED_LIST}
+        mobile = MapsTransport(redirects=redirects)
+        desktop = self.run_parser(MapsTransport(REDIRECTED_LIST))
+        self.assertEqual(self.run_parser(mobile, MOBILE), desktop)
+        self.assertEqual(mobile.paths, [SHORT, LONG, "https://www.google.com.hk/url", LONG,
+                                        "https://www.google.com" + api.ENTITY_PATH])
+
+        for invalid_view, error in (
+            (REDIRECTED_LIST.replace("!2sexample!", "!2sother!"), api.MapsTransportError),
+            ("https://www.google.com.hk/sorry/index", api.GoogleVerification),
+        ):
+            with self.subTest(view=invalid_view):
+                blocked = MapsTransport(redirects={**redirects, second_list: invalid_view})
+                with self.assertRaises(error):
+                    self.run_parser(blocked, MOBILE)
+                self.assertEqual(blocked.paths, mobile.paths[:-1])
+
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
