@@ -11,7 +11,7 @@ import time
 import urllib.request
 from collections import deque
 from threading import Lock
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit
 
 
@@ -154,6 +154,13 @@ class MapsRedirect(urllib.request.HTTPRedirectHandler):
         elif not valid_url(newurl, allow_regional=True):
             fp.close()
             raise MapsTransportError(f"{redirect_failure(newurl)}:from_{stage}")
+        visited = getattr(req, "redirect_dict", {})
+        if visited.get(newurl, 0) >= self.max_repeats:
+            fp.close()
+            raise MapsTransportError(f"redirect_repeat:{stage}:{path_kind(target.path)}")
+        if len(visited) >= self.max_redirections:
+            fp.close()
+            raise MapsTransportError(f"redirect_limit:{stage}:{path_kind(target.path)}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -248,6 +255,9 @@ def worker():
         return VERIFY_EXIT
     except TimeoutError:
         return TIMEOUT_EXIT
+    except HTTPError as error:
+        sys.stdout.write(f"http_{error.code}:{path_kind(urlsplit(error.url).path)}")
+        return 1
     except URLError as error:
         if isinstance(error.reason, TimeoutError):
             return TIMEOUT_EXIT
