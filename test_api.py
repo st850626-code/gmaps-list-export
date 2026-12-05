@@ -12,6 +12,7 @@ import api
 
 SHORT = "https://maps.app.goo.gl/FictionalList"
 LONG = "https://www.google.com/maps/placelists/list/example"
+REDIRECTED_LIST = "https://www.google.com/maps/@/data=!3m1!4b1!4m3!11m2!2sexample!3e3"
 
 
 class MapsTransport(urllib.request.HTTPSHandler):
@@ -47,9 +48,9 @@ class TransportTests(unittest.TestCase):
             return api.parse_maps(url)
 
     def test_short_and_long_links_use_real_parser(self):
-        for url in (SHORT, LONG):
-            with self.subTest(url=url):
-                transport = MapsTransport()
+        for url, redirect in ((SHORT, LONG), (SHORT, REDIRECTED_LIST), (LONG, LONG)):
+            with self.subTest(url=url, redirect=redirect):
+                transport = MapsTransport(redirect)
                 payload = self.run_parser(transport, url)
                 self.assertEqual(payload["title"], "測試清單")
                 self.assertEqual(payload["count"], 1)
