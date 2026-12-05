@@ -41,6 +41,11 @@ class MapsTransportError(ValueError):
     pass
 
 
+class ResolvedListRedirect(Exception):
+    def __init__(self, url):
+        self.url = url
+
+
 def path_kind(path):
     if path.startswith("/maps/placelists/list/"):
         return "list"
@@ -126,6 +131,25 @@ def valid_wrapper_destination(url):
     return bool(parsed and parsed.hostname in {MAPS_HOST, REGIONAL_MAPS_HOST} and LIST_PATH.fullmatch(parsed.path))
 
 
+def list_id(url):
+    path = urlsplit(url).path
+    match = re.search(r"!2s(-?[\w-]+)!", path) or re.match(r"/maps/placelists/list/(-?[\w-]+)/?$", path)
+    return match.group(1) if match else None
+
+
+def is_wrapped_list_view(source, target, visited):
+    if path_kind(source.path) != "list" or path_kind(target.path) != "view":
+        return False
+    source_id = list_id(source.geturl())
+    if not source_id or list_id(target.geturl()) != source_id:
+        return False
+    for previous in visited:
+        destination = wrapper_destination(previous)
+        if destination and valid_wrapper_destination(destination) and list_id(destination) == source_id:
+            return True
+    return False
+
+
 class MapsRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = 3
     max_repeats = 1
@@ -159,18 +183,33 @@ class MapsRedirect(urllib.request.HTTPRedirectHandler):
             fp.close()
             raise MapsTransportError(f"redirect_repeat:{stage}:{path_kind(target.path)}")
         if len(visited) >= self.max_redirections:
+            if is_wrapped_list_view(source, target, visited):
+                # Google has supplied the same list reference in Location. The
+                # browser view does not need to be fetched to read that list.
+                with fp:
+                    if CHALLENGE_BODY.search(fp.read(65536)):
+                        raise GoogleVerification("verification_page")
+                raise ResolvedListRedirect(newurl)
             fp.close()
             raise MapsTransportError(f"redirect_limit:{stage}:{path_kind(target.path)}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        try:
+            return super().http_error_302(req, fp, code, msg, headers)
+        except ResolvedListRedirect as reference:
+            return BufferedMapsResponse(b"", fp, url=reference.url)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
 
 class BufferedMapsResponse(io.BytesIO):
-    def __init__(self, content, response):
+    def __init__(self, content, response, *, url=None):
         super().__init__(content)
         self.headers = response.headers
-        self.url = response.url
-        self.code = 200
-        self.msg = "OK"
+        self.url = url or response.url
+        self.code = response.code
+        self.msg = "OK" if self.code == 200 else "Found"
 
     def info(self):
         return self.headers
