@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import subprocess
@@ -11,6 +12,7 @@ import api
 
 
 SHORT = "https://maps.app.goo.gl/FictionalList"
+LEGACY = "https://goo.gl/maps/FictionalList"
 LONG = "https://www.google.com/maps/placelists/list/example"
 REDIRECTED_LIST = "https://www.google.com/maps/@/data=!3m1!4b1!4m3!11m2!2sexample!3e3"
 
@@ -24,7 +26,7 @@ class MapsTransport(urllib.request.HTTPSHandler):
         url = request.full_url
         self.paths.append(url.split("?", 1)[0])
         headers = Message()
-        if url == SHORT:
+        if url in {SHORT, LEGACY}:
             headers["Location"] = self.redirect
             response = addinfourl(io.BytesIO(), headers, url, 302)
             response.msg = "Found"
@@ -48,7 +50,7 @@ class TransportTests(unittest.TestCase):
             return api.parse_maps(url)
 
     def test_short_and_long_links_use_real_parser(self):
-        for url, redirect in ((SHORT, LONG), (SHORT, REDIRECTED_LIST), (LONG, LONG)):
+        for url, redirect in ((SHORT, LONG), (SHORT, REDIRECTED_LIST), (LEGACY, LONG), (LONG, LONG)):
             with self.subTest(url=url, redirect=redirect):
                 transport = MapsTransport(redirect)
                 payload = self.run_parser(transport, url)
@@ -84,7 +86,9 @@ class ApiTests(unittest.TestCase):
         api.usage.clear()
         api.google_blocked = False
         api.parsing = False
-        config = patch.dict(api.app.config, {"MAPS_API_KEY": "local-test-only", "TESTING": True})
+        config = patch.dict(api.app.config, {
+            "MAPS_API_KEY": "local-test-only", "MAPS_SITE_KEY_SHA256": "", "TESTING": True,
+        })
         config.start()
         self.addCleanup(config.stop)
         self.client = api.app.test_client()
@@ -107,6 +111,16 @@ class ApiTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(self.parse(url).status_code, 400)
         self.assertEqual(self.parse("a" * 9000).status_code, 413)
+
+    def test_site_secret_is_checked_against_digest(self):
+        key = "fictional-site-secret"
+        digest = hashlib.sha256(key.encode()).hexdigest()
+        with patch.dict(api.app.config, {"MAPS_API_KEY": "", "MAPS_SITE_KEY_SHA256": digest}):
+            for provided, status in (("", 401), (digest, 401), (key, 200)):
+                self.headers = {"X-API-Key": provided}
+                output = subprocess.CompletedProcess([], 0, '{"success":true}')
+                with patch.object(api.subprocess, "run", return_value=output):
+                    self.assertEqual(self.parse().status_code, status)
 
     def test_success_is_private_and_request_is_sent_only_on_stdin(self):
         output = '{"success":true,"title":"測試清單","count":0,"places":[]}'
