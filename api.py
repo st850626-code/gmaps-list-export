@@ -34,6 +34,27 @@ class GoogleVerification(Exception):
     pass
 
 
+class MapsTransportError(ValueError):
+    pass
+
+
+def redirect_failure(url):
+    parsed = urlsplit(url)
+    if len(url) > 4096:
+        return "redirect_too_long"
+    if parsed.fragment:
+        return "redirect_fragment"
+    if parsed.hostname not in {"www.google.com", "maps.app.goo.gl", "goo.gl"}:
+        return "redirect_google_host" if re.fullmatch(r"(?:[a-z0-9-]+\.)?google\.(?:com|[a-z]{2}|com\.[a-z]{2})", parsed.hostname or "") else "redirect_other_host"
+    if re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
+        return "redirect_encoded_path"
+    if parsed.path.startswith("/maps/placelists/list/"):
+        return "redirect_list_path"
+    if parsed.path.startswith("/maps/@"):
+        return "redirect_view_path"
+    return "redirect_other_path"
+
+
 def valid_url(url, *, allow_entity=False):
     if not isinstance(url, str) or len(url) > 4096 or re.search(r"[\x00-\x20\x7f\\]", url):
         return False
@@ -65,9 +86,12 @@ class MapsRedirect(urllib.request.HTTPRedirectHandler):
         ):
             fp.close()
             raise GoogleVerification
-        if urlsplit(req.full_url).path == ENTITY_PATH or not valid_url(newurl):
+        if urlsplit(req.full_url).path == ENTITY_PATH:
             fp.close()
-            raise ValueError("Unexpected Maps redirect")
+            raise MapsTransportError("entity_redirect")
+        if not valid_url(newurl):
+            fp.close()
+            raise MapsTransportError(redirect_failure(newurl))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -109,15 +133,16 @@ class MapsResponse(urllib.request.BaseHandler):
             if CHALLENGE_BODY.search(sample):
                 raise GoogleVerification
             if response.code != 200:
-                raise URLError("Maps returned an unexpected status")
+                stage = "entity" if entity else "resolve"
+                raise MapsTransportError(f"{stage}_http_{response.code}")
             if entity:
                 max_bytes = 8 * 1024 * 1024
                 sample += response.read(max_bytes - len(sample) + 1)
                 if len(sample) > max_bytes:
-                    raise ValueError("Maps response too large")
+                    raise MapsTransportError("entity_too_large")
                 stripped = sample.lstrip()
                 if not stripped.startswith((b")]}'", b"[")):
-                    raise ValueError("Unexpected Maps response")
+                    raise MapsTransportError("entity_format")
         return BufferedMapsResponse(sample, response)
 
 
@@ -158,10 +183,17 @@ def worker():
     except TimeoutError:
         return TIMEOUT_EXIT
     except URLError as error:
-        return TIMEOUT_EXIT if isinstance(error.reason, TimeoutError) else 1
+        if isinstance(error.reason, TimeoutError):
+            return TIMEOUT_EXIT
+        sys.stdout.write(f"transport_{type(error.reason).__name__}")
+        return 1
     except SystemExit:
         return INVALID_LIST_EXIT
-    except Exception:
+    except MapsTransportError as error:
+        sys.stdout.write(str(error))
+        return 1
+    except Exception as error:
+        sys.stdout.write(f"parser_{type(error).__name__}")
         return 1
 
 
@@ -263,6 +295,8 @@ def parse():
             return error_response(400, "invalid_url", "這個連結未指向 Google Maps 收藏清單")
         if result.returncode == 0:
             return jsonify(json.loads(result.stdout))
+        reason = result.stdout if re.fullmatch(r"[A-Za-z0-9_]{1,64}", result.stdout or "") else "worker_failure"
+        app.logger.warning("maps_parse_failed reason=%s", reason)
     except subprocess.TimeoutExpired:
         return error_response(504, "timeout", "讀取逾時")
     except (OSError, ValueError):
