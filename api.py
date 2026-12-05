@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import io
 import json
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 
 LIST_PATH = re.compile(r"/maps/(?:placelists/list/-?[A-Za-z0-9_-]+/?|@[^/]*/data=[^/]+/?)")
 SHORT_PATH = re.compile(r"/[A-Za-z0-9]+/?")
+LEGACY_SHORT_PATH = re.compile(r"/maps/[A-Za-z0-9]+/?")
 ENTITY_PATH = "/maps/preview/entitylist/getlist"
 CHALLENGE_HOSTS = {"accounts.google.com", "consent.google.com", "sorry.google.com"}
 CHALLENGE_BODY = re.compile(
@@ -44,6 +46,8 @@ def valid_url(url, *, allow_entity=False):
         return False
     if parsed.netloc.lower() in {"maps.app.goo.gl", "maps.app.goo.gl:443"}:
         return bool(SHORT_PATH.fullmatch(parsed.path))
+    if parsed.netloc.lower() in {"goo.gl", "goo.gl:443"}:
+        return bool(LEGACY_SHORT_PATH.fullmatch(parsed.path))
     if parsed.netloc.lower() not in {"www.google.com", "www.google.com:443"}:
         return False
     return bool(LIST_PATH.fullmatch(parsed.path)) or (allow_entity and parsed.path == ENTITY_PATH)
@@ -168,7 +172,11 @@ if __name__ == "__main__":
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
-app.config.update(MAX_CONTENT_LENGTH=8192, MAPS_API_KEY=os.environ.get("MAPS_API_KEY", ""))
+app.config.update(
+    MAX_CONTENT_LENGTH=8192,
+    MAPS_API_KEY=os.environ.get("MAPS_API_KEY", ""),
+    MAPS_SITE_KEY_SHA256=os.environ.get("MAPS_SITE_KEY_SHA256", ""),
+)
 usage = deque()
 state_lock = Lock()
 parsing = False
@@ -177,6 +185,17 @@ google_blocked = False
 
 def error_response(status, code, message):
     return jsonify(success=False, code=code, error=message), status
+
+
+def authorized(key):
+    if not key:
+        return False
+    provided = key.encode()
+    expected = app.config["MAPS_API_KEY"].encode()
+    if expected and hmac.compare_digest(provided, expected):
+        return True
+    digest = app.config["MAPS_SITE_KEY_SHA256"].encode()
+    return bool(digest) and hmac.compare_digest(hashlib.sha256(provided).hexdigest().encode(), digest)
 
 
 @app.after_request
@@ -193,16 +212,14 @@ def too_large(_error):
 @app.get("/")
 @app.get("/health")
 def health():
-    return jsonify(service="Maps to AI", status="online", version="0.2.1")
+    return jsonify(service="Maps to AI", status="online", version="0.2.2")
 
 
 @app.post("/api/parse")
 def parse():
     global parsing, google_blocked
 
-    expected = app.config["MAPS_API_KEY"]
-    provided = request.headers.get("X-API-Key", "")
-    if not expected or not hmac.compare_digest(provided.encode(), expected.encode()):
+    if not authorized(request.headers.get("X-API-Key", "")):
         return error_response(401, "unauthorized", "Unauthorized")
 
     data = request.get_json(silent=True)
