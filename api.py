@@ -45,7 +45,11 @@ def redirect_failure(url):
     if parsed.fragment:
         return "redirect_fragment"
     if parsed.hostname not in {"www.google.com", "maps.app.goo.gl", "goo.gl"}:
-        return "redirect_google_host" if re.fullmatch(r"(?:[a-z0-9-]+\.)?google\.(?:com|[a-z]{2}|com\.[a-z]{2})", parsed.hostname or "") else "redirect_other_host"
+        host = parsed.hostname or ""
+        if re.fullmatch(r"(?:www\.|maps\.)?google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})", host):
+            kind = "list" if parsed.path.startswith("/maps/placelists/list/") else "view" if parsed.path.startswith("/maps/@") else "other"
+            return f"redirect_google_host:{host}:{kind}"
+        return "redirect_other_host"
     if re.search(r"%(?:2f|5c|2e)", parsed.path, re.I):
         return "redirect_encoded_path"
     if parsed.path.startswith("/maps/placelists/list/"):
@@ -295,7 +299,7 @@ def parse():
             return error_response(400, "invalid_url", "這個連結未指向 Google Maps 收藏清單")
         if result.returncode == 0:
             return jsonify(json.loads(result.stdout))
-        reason = result.stdout if re.fullmatch(r"[A-Za-z0-9_]{1,64}", result.stdout or "") else "worker_failure"
+        reason = result.stdout if re.fullmatch(r"[A-Za-z0-9_.:]{1,96}", result.stdout or "") else "worker_failure"
         app.logger.warning("maps_parse_failed reason=%s", reason)
     except subprocess.TimeoutExpired:
         return error_response(504, "timeout", "讀取逾時")
